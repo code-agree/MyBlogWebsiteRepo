@@ -1,196 +1,164 @@
 +++
 title = '云环境下 DPDK 收包路径中的时间可观测性缺口'
 date = 2026-11-17T16:30:00+08:00
+lastmod = 2026-12-25T16:32:00+08:00
 draft = false
 tags = ["HFT", "Network", "Performance", "Linux"]
 +++
 
+在 AWS 上接收行情时，假设我们测到一个包从硬件收包到应用取回用了 5 µs。下一步该优化什么？是设备交付慢，收包线程轮询得不够勤，还是驱动取包花的时间太长？
 
-### 背景
+要回答这个问题，得知道这 5 µs 里发生了哪些事件，以及我们能给其中哪些事件打时间戳。
 
-延迟测量的本质是在事件链上放置两个时间戳，然后求差。对于网络收包，理想的事件链是：
+### 把一个包的 5 µs 拆开
 
+先看同一条接收队列上的一个单段包。假设所有时钟已经校准，暂时忽略读钟本身的开销。
+
+| 时刻 | 发生了什么 | 如何观测 |
+|---|---|---|
+| `H` | 包经过设备的硬件接收打点位置 | 设备随包提供硬件时间戳 |
+| `V` | 设备发布的完成项对收包线程可见 | 通常缺少这个状态变化本身的时间戳 |
+| `P` | 轮询驱动（PMD）第一次检查到该完成项就绪 | 在检查成功处插桩 |
+| `R` | 应用从 `rte_eth_rx_burst()` 取回包含该包的一批数据 | 在调用返回后立即读钟 |
+
+```text
+H ── 设备交付 ── V ── 等待检查 ── P ── 等待与处理 ── R
+
+R - H = (V - H) + (P - V) + (R - P)
 ```
-数据包到达网卡 → MAC 层接收 → 软件可见 → 协议栈处理 → 应用消费
+
+只有首尾两个时间戳时，我们知道总耗时。加上 `P`，就能把总耗时分成驱动看到包之前和之后两段。**即使这三个时间戳都精确无误，前一段里仍有两种原因分不开。**
+
+#### 同一组读数，两种原因
+
+以硬件收包为时间零点。4 µs 后驱动第一次看到完成项，5 µs 后应用取回包。下面两种情况都会产生这组读数。数字仅用于推导。
+
+| 情况 | 完成项何时可见 `V` | 设备交付 `V - H` | 等待检查 `P - V` | 观测后到返回 `R - P` |
+|---|---:|---:|---:|---:|
+| A | 0.5 µs | 0.5 µs | 3.5 µs | 1 µs |
+| B | 3.5 µs | 3.5 µs | 0.5 µs | 1 µs |
+
+在 A 中，更早轮询可能省下大部分等待。在 B 中，即使收包线程一直空转，也要等到第 3.5 µs 才能看到这个包。单看 `P - H = 4 µs`，无法决定是否值得为这条队列多占一个核。
+
+还可以多记一个时刻。假设第 3 µs 检查了**同一个完成项**，确认它尚未就绪，第 4 µs 再查时已经就绪。若期间没有其他消费者取走或复用该项，且就绪状态持续到消费，那么 `3 µs < V ≤ 4 µs`。这就排除了 A，并把等待检查的时间限制在 1 µs 以内。
+
+实际打点时，可以在上一次检查前和本次检查后分别有序读钟，给 `V` 留出包含检查开销的区间。若上一轮用完收包预算就返回，根本没检查到该项，就不能拿上次返回时间当作 `V` 的下界。
+
+### 一次 burst 能告诉我们什么
+
+一次 `rte_eth_rx_burst()` 取回 8 个包，应用在返回后读一次 CPU 时间戳计数器（TSC），就得到了这 8 个包共享的终点 `R`。在调用前后各做一次有序读数，可以估计整次调用用时。但包可能在调用开始前就已排队，调用耗时无法代表它等了多久。
+
+[DPDK 26.07 的 `rte_eth_rx_burst()` 实现](https://github.com/DPDK/dpdk/blob/v26.07/lib/ethdev/rte_ethdev.h#L6416-L6443)区分了两次返回。先由驱动的收包函数返回到 ethdev，再由 ethdev 返回到应用。
+
+```text
+应用调用 rte_eth_rx_burst()
+    PMD 执行 rx_pkt_burst()
+        检查完成项，组包，按需补充接收缓冲区
+    PMD 返回到 ethdev
+    ethdev 调用已注册的 RX 回调（若启用）    ← cb_tsc
+rte_eth_rx_burst() 返回到应用
+应用读取 TSC                               ← ret_tsc
 ```
 
-每个箭头都是延迟的一部分。你能放置时间戳的位置越早，能观测到的延迟分量就越多。
+用 `rte_eth_add_rx_callback()` 注册的回调在这两次返回之间运行。在回调入口读到的 `cb_tsc` 比应用返回后读到的 `ret_tsc` 更靠前，两者都无法恢复各个包的接收时刻。
 
-在物理网卡上，这个问题有标准解法：**IEEE 1588 / PTP 硬件时间戳**。网卡在 MAC 层收到帧的瞬间，由硬件电路写入时间戳。DPDK 对此有完整的 API：`rte_mbuf.timestamp`、`PKT_RX_TIMESTAMP`、`rte_eth_read_clock()`。在 Intel、Mellanox 等物理网卡上，这条路径是通的。
+如果每个包都带有同一硬件时基下的 `H`，情形就不同了。设第一个包和第八个包到返回时的延迟分别为 `L₁` 和 `L₈`。因为终点相同，`L₁ - L₈ = (R - H₁) - (R - H₈) = H₈ - H₁`。例如硬件记录第八个包晚到 2 µs，第一个包到返回的耗时就多了 2 µs。**只比较同一批内的延迟差，连 CPU 和硬件时钟的偏移都不必知道。**
 
-**但在云上，网卡是虚拟的，这条路径断了。**
+### 在 AWS ENA 上取得起点 H
 
-我们在 AWS 上运行低延迟行情接收服务，需要对收包路径做逐包级别的延迟分解。在这个过程中，我们发现了 DPDK 架构中一个结构性的可观测性缺口——并不得不用一个 PMD 驱动层面的 patch 来填补它。这篇文章记录问题的来龙去脉和我们的做法。
+> **2026 年 12 月 25 日勘误**　原文说「AWS 上没有硬件时间戳，改驱动是唯一选择」，这个结论有误。符合条件的 EC2 实例支持入站硬件时间戳。原文也把首次软件观测到回调的整段耗时归给了驱动，后文用跨批取包的例子说明这项误差。
 
----
+[AWS 在 2025 年 6 月 23 日宣布](https://aws.amazon.com/about-aws/whats-new/2025/06/amazon-time-sync-nanosecond-hardware-packet-timestamps/)，符合条件的 EC2 实例可为入站包附加 64 位纳秒时间戳。硬件打点使用 Amazon Time Sync 的 PTP 硬件时钟（PHC）作为参考。[EC2 文档](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/set-time.html)列出了 Linux 和 PHC 支持要求。虚拟机和裸金属实例都有支持的型号，具体还要核对[实例系列、区域和精确时间置放群组的条件](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configure-ec2-ntp.html)。
 
-### 问题
+[上游 DPDK 25.11](https://doc.dpdk.org/guides-25.11/rel_notes/release_25_11.html) 为 ENA 加入了纳秒分辨率的 RX 硬件时间戳支持。[ENA 驱动文档](https://doc.dpdk.org/guides-25.11/nics/ena.html)明确要求平台支持这项功能。在 [DPDK 26.07 的实现](https://github.com/DPDK/dpdk/blob/v26.07/drivers/net/ena/ena_ethdev.c#L2718-L2723)中，驱动根据设备上报的能力决定是否向应用声明时间戳卸载。
 
-#### 虚拟网卡没有"到达"的概念
+因此，系统能用 PHC 校时，只能说明有参考时钟。要确认应用拿到了 `H`，还要沿着实际收包路径检查端口和包头。这里的 `H` 以 AWS 定义的硬件打点位置为准，无法据此推断某个比特到达物理端口 MAC 的时刻。
 
-Virtio 和 AWS ENA 是两种典型的虚拟/半虚拟网络设备。它们的收包机制与物理网卡有根本区别：
+#### 怎样验证自己的 ENA 端口
 
-| | 物理网卡 | virtio / ENA |
-|--|---------|-------------|
-| 数据来源 | 线缆上的电信号 | Hypervisor 写入共享内存 |
-| "到达"的含义 | 帧到达 MAC 层 | Host 侧将 descriptor 放入 used ring / CQ |
-| 硬件时间戳 | ✅ 由网卡电路打入 | ❌ 没有对应硬件 |
-| `rte_eth_read_clock()` | ✅ 读网卡本地时钟 | ❌ 未实现 |
+以 DPDK 26.07 的 `net_ena` 为例，我们可以从端口一直查到包头。
 
-虚拟网卡的"到达"不是一个物理事件，而是一次内存写入。Host 侧的 vhost/Nitro 进程将包数据拷贝到 Guest 的共享内存区，然后更新 used ring 或 completion queue 的指针。Guest 侧的 PMD 驱动在下一次 poll 时读到这个变化。
-
-**这是 Guest 内软件能感知到的最早时刻。但 DPDK 不会在这个时刻打时间戳。**
-
-#### `rte_eth_rx_burst()` 是一个刻意的黑盒
-
-DPDK 的收包 API 只有一个函数签名：
+1. 用 `rte_eth_dev_info_get()` 确认驱动名，并检查 `rx_offload_capa` 是否包含 `RTE_ETH_RX_OFFLOAD_TIMESTAMP`。缺少该位时，只能确认当前端口和驱动组合没有提供这项卸载。
+2. 在 `rte_eth_dev_configure()` 前把该位加入 `port_conf.rxmode.offloads`。检查配置、队列初始化和启动的返回值，再用 `rte_eth_dev_conf_get()` 核对实际配置。
+3. 在主进程初始化时用 [`rte_mbuf_dyn_rx_timestamp_register()`](https://doc.dpdk.org/api-25.11/rte__mbuf__dyn_8h.html) 取得标准动态字段的偏移和 RX 有效标志。注册成功只说明字段可用。每个包都要再检查标志。
 
 ```c
-uint16_t rte_eth_rx_burst(uint16_t port_id, uint16_t queue_id,
-                          struct rte_mbuf **rx_pkts, uint16_t nb_pkts);
-```
+/* 初始化一次。以下片段假设已核对 ENA 端口并启用卸载。 */
+int ts_offset;
+uint64_t ts_flag;
+if (rte_mbuf_dyn_rx_timestamp_register(&ts_offset, &ts_flag) != 0)
+    return -1;
 
-语义很简单：给我最多 `nb_pkts` 个包，返回实际拿到的数量。调用者不需要知道、也无法知道：包是在这次 poll 中首次出现在 used ring 里的，还是上次 poll 就在了但没取完；burst 内部处理了多长时间；各个包在 burst 内部是按什么顺序从 descriptor ring 中摘取的。
-
-这个黑盒抽象是有意为之。DPDK 支持几十种网卡驱动，每种驱动的内部实现差异极大（split ring / packed ring / completion queue；scalar / vector / NEON 路径；mergeable / non-mergeable buffer）。统一的 API 契约必须足够简单，才能让上层代码不依赖任何驱动特定的行为。
-
-**代价是：burst 内部的时间维度信息被彻底抹掉了。**
-
-应用层能做的最早打点，是在 `rte_eth_rx_burst()` 返回之后。DPDK 提供了 `rte_eth_add_rx_callback()` 机制，允许注册回调函数在 burst 返回后执行。但这个回调拿到的时间戳（`rx_tsc`），包含了 burst 内部所有处理的耗时：
-
-```
-PMD 首次读到 used ring ──┐
-   descriptor 解析        │
-   mbuf 构建              ├── 全部被压进 rx_tsc
-   scatter-gather 合并    │
-   ring refill            │
-   burst 返回 ───────────┘
-   RxCallback: rx_tsc = rdtscp()
-```
-
-对于一个 burst 32 个包、其中有 mergeable buffer 需要多段拼接的场景，这段被压在一起的时间可以到微秒量级。而在低延迟行情接收中，微秒就是你要测量的信号本身。
-
-#### 在 AWS 上，不存在替代方案
-
-| 替代方案 | 在 AWS 上可行？ | 说明 |
-|---------|---------------|------|
-| IEEE 1588 / PTP 硬件时间戳 | ❌ | ENA / Nitro 未实现 |
-| `rte_eth_read_clock()` | ❌ | ENA 驱动未实现 |
-| `rx_timestamp` mbuf offload | ❌ | 需要硬件支持 |
-| eBPF / XDP 时间戳 | ❌ | 绕过了用户态协议栈，不兼容 F-Stack 架构 |
-| burst 返回后立即打 TSC | ✅ 但不够 | 就是 `rx_tsc`，无法分解 PMD 内部耗时 |
-
-关键点：**无论用 VM 还是 bare metal（*.metal），AWS 上的网络接口都是 ENA**。Bare metal 只是消除了 hypervisor 的调度抖动，底层网卡仍然是 Nitro/ENA，仍然没有硬件时间戳。
-
----
-
-### 方案
-
-#### 在 PMD 收包路径最早可见处注入 TSC
-
-做法在概念上很简单：在 PMD 驱动内部、`virtqueue_nused()` 或 CQ phase 检查返回"有新包"的那一刻，立即读一次 TSC，写入 mbuf 的动态字段。
-
-实现利用 DPDK 的 `rte_mbuf_dynfield` 机制（19.11 引入），在 mbuf 中注册一个 8 字节字段存储这个时间戳（`pmd_tsc`）。
-
-以 virtio split-ring mergeable 路径为例，打点位置是：
-
-```c
-// virtio_rxtx.c — virtio_recv_mergeable_pkts()
-
-nb_used = virtqueue_nused(vq);         // acquire barrier, 读 used ring
-observe_cons_idx = vq->vq_used_cons_idx;
-pmd_observe_snapshot(vq, nb_used,      // ← 在这里打 pmd_tsc
-    observe_cons_idx);
-
-// ... 后续才是 descriptor 解析、mbuf 构建、merge 处理
-```
-
-`snapshot` 函数的核心逻辑：
-
-```c
-static inline void
-pmd_observe_snapshot(struct virtqueue *vq,
-        uint16_t nb_used, uint16_t used_cons_idx)
-{
-    uint64_t observe_tsc;
-    uint16_t i;
-
-    if (nb_used == 0 || !pmd_observe_active)
-        return;
-
-    // lfence; rdtscp; lfence — 完全有序的 TSC 读取
-    observe_tsc = pmd_observe_ordered_tsc();
-
-    for (i = 0; i < nb_used; i++) {
-        const uint16_t ring_idx = (used_cons_idx + i) &
-            (vq->vq_nentries - 1);
-        const uint16_t desc_idx = (uint16_t)
-            vq->vq_split.ring.used->ring[ring_idx].id;
-        struct rte_mbuf *mbuf = vq->vq_descx[desc_idx].cookie;
-        uint64_t *field;
-
-        if (mbuf == NULL)
-            continue;
-        field = pmd_observe_field(mbuf);
-        if (*field == 0)        // 仅首次写入，不覆盖更早的观测
-            *field = observe_tsc;
+/* 遍历本次 burst 返回的包。 */
+for (uint16_t i = 0; i < nb_rx; ++i) {
+    const struct rte_mbuf *head = pkts[i];
+    if (!(head->ol_flags & ts_flag)) {
+        ++missing_hw_ts;
+        continue;
     }
+    const rte_mbuf_timestamp_t hw_ns =
+        *RTE_MBUF_DYNFIELD(head, ts_offset, const rte_mbuf_timestamp_t *);
+    record_hw_timestamp(i, hw_ns);
 }
 ```
 
-ENA 驱动的做法类似，切入点是 completion queue 的 phase bit 翻转检查。
+片段只展示时间戳采集，`i` 是批内下标。跨批分析时还要记录队列、批次和包序号。没有有效标志的包单独计数，避免用软件时间填进硬件样本。
 
-#### 获得 `pmd_tsc` 之后，延迟分解变为可能
+在这个版本中，ENA 从[完成描述符](https://github.com/DPDK/dpdk/blob/v26.07/drivers/net/ena/base/ena_eth_com.c#L699-L705)取值，组好 mbuf 链后[对包头调用一次](https://github.com/DPDK/dpdk/blob/v26.07/drivers/net/ena/ena_ethdev.c#L2997-L3014) `ena_rx_mbuf_prepare()`，[写入时间戳并设置标志](https://github.com/DPDK/dpdk/blob/v26.07/drivers/net/ena/ena_ethdev.c#L728-L736)。一个包跨多个 mbuf 时，读头段就够了。
 
+`rte_eth_read_clock()` 读的是设备当前的时钟值。即使调用失败，也不能据此判断设备没有给先前收到的包打时间戳。[26.07 的 ENA PMD 操作表](https://github.com/DPDK/dpdk/blob/v26.07/drivers/net/ena/ena_ethdev.c#L344-L369)没有实现 `.read_clock`，仍然可以交付逐包时间戳。换用其他 PMD 时，还要确认[动态字段的单位和时间原点](https://github.com/DPDK/dpdk/blob/v26.07/lib/mbuf/rte_mbuf_dyn.h#L271-L286)。
+
+### 在驱动里观测 P
+
+如果只关心 `R - H`，拿到逐包硬件时间戳并校准时钟就够了。要判断延迟主要出现在驱动看到包之前还是之后，才需要额外记录 `P`。用独立的动态字段记录检查成功后的 TSC 读数 `pmd_tsc`，保留硬件时间戳。下面分别看两种驱动如何判断「就绪」。
+
+#### ENA 检查单个完成项
+
+ENA 使用完成队列（CQ）。[驱动读取当前完成描述符的 phase 位](https://github.com/DPDK/dpdk/blob/v26.07/drivers/net/ena/base/ena_eth_com.c#L8-L33)，与队列预期值比较，匹配后执行读屏障。在这里读 TSC，记录的是本次检查成功后的时刻。对于跨多个描述符的包，要先约定测量首段可见还是所有段都已观察到。
+
+#### virtio 一次可以看到多个完成项
+
+在使用 split ring 并启用可合并接收缓冲区时，[virtio 的标量收包函数](https://github.com/DPDK/dpdk/blob/v26.07/drivers/net/virtio/virtio_rxtx.c#L1384-L1421)先通过 `virtqueue_nused()` 读取可消费的 used 项数，再根据本次预算决定取多少。把打点放在两步之间，逻辑可以简化为下面的伪代码。
+
+```text
+把接收缓冲区重新交给设备前，清除上一轮的观测标记
+
+nb_used = virtqueue_nused(vq)
+如果启用了观测且 nb_used > 0
+    t = 有序读取 TSC
+    遍历从当前消费位置开始的 nb_used 个完成项
+        如果本轮还没有记录过该项，就记下 t
+按原有预算取包并组装 mbuf 链
 ```
-pmd_tsc ───────────────── rx_tsc ───────────── 应用处理完成
-   │                         │                      │
-   └── PMD 内部处理耗时 ─────┘── 协议栈 + 回调开销 ─┘
-       (descriptor 解析,           (TCP/IP 处理,
-        mbuf 构建,                  TLS 解密,
-        scatter-gather)             帧解析)
-```
 
-#### 工程细节
+这里的 `nb_used` 计的是 used 项。一个包可以占用多个接收缓冲区。快照中的项共享一次读数，无法还原各项先后变为可见的时刻。若自定义探针按段记录，且所有段的记录都有效、时钟一致，可以取最大值表示探针已经见过全部段。还要覆盖[末包补取其余段的路径](https://github.com/DPDK/dpdk/blob/v26.07/drivers/net/virtio/virtio_rxtx.c#L1489-L1517)，漏记时标为缺失。这套按段规则仅适用于自定义软件探针。
 
-**激活控制**。通过环境变量 `CRYPTO_RX_PMD_OBSERVE=1` 在驱动初始化时决定是否注册 dynfield。运行时用 `active` flag 控制热路径分支。未激活时唯一的开销是一次分支判断，分支预测器会学到总是不跳转。
+**为什么要在缓冲区复用前清标记？** [`rte_pktmbuf_reset()`](https://github.com/DPDK/dpdk/blob/v26.07/lib/mbuf/rte_mbuf.h#L1009-L1024) 不会清空任意自定义动态字段。若只检查 `*field == 0`，复用的 mbuf 可能保留上一个包的非零 TSC。这个旧值甚至能通过「早于回调」的检查。
 
-**路径兼容性**。并非所有 PMD 收包路径都能安全插入观测。Virtio 的 packed ring、vector、inorder 路径的 descriptor 布局和遍历方式不同，当前实现仅支持 split ring scalar mergeable 路径——这是 virtio 在 QEMU/KVM 下的默认配置。如果检测到不兼容的路径组合，驱动初始化会拒绝激活并返回 `-ENOTSUP`。
+#### 一个跨两次轮询的反例
 
-**多段包（chained mbuf）**。一个逻辑包可能由多个 mbuf segment 拼接而成。每个 segment 有自己的 `pmd_tsc`，应用层取所有 segment 中最大的值作为该包的观测时间（包在所有段都可见之后才算"到达"），并校验所有段都有有效值（非零且不超过 `rx_tsc`）。
+假设 32 个单段包已在 virtio 的 used ring 中，第一次快照给它们记下同一个 `pmd_tsc`，这次只交付前 8 个。应用处理完这 8 个包之后才再次轮询，取走第 9 个包。
 
-**Weak symbol 链接**。应用层通过 `__attribute__((weak))` 引用驱动中的全局变量，使得同一份应用代码既能链接 patched DPDK（trace 构建）也能链接原版 DPDK（生产构建）。
+第 9 个包的 `cb_tsc - pmd_tsc` 把应用处理前 8 个包的时间也算了进去。即使包在同一批返回，差值也可能包含同批其他包的处理、队列补充、插桩和线程被抢占的时间。要分析具体步骤，还得在对应代码段两端采样。
 
-#### 为什么 DPDK 上游不做这个
+快照本身也会改变结果。上例只交付 8 个包，却查看了 32 个完成项。队列积压时，后续快照还可能重复扫描未取走的项。评估开销时，应在相同负载下比较探针开启和关闭时的吞吐、丢包和尾延迟，并记录队列积压与每批包数。
 
-这个 patch 在技术上不复杂，但它没有出现在 DPDK 上游，原因是生态结构问题：
+### 如何把时间戳换算成延迟
 
-**DPDK 社区的假设**：需要精确时间戳的用户 → 使用物理网卡 → 有硬件时间戳 → 不需要软件观测点。核心贡献者是网卡厂商（Intel、NVIDIA/Mellanox、Marvell）和电信厂商，场景都是物理网卡。
+前面的推导假设所有事件都在同一条时间轴上。实际采集时，ENA 的 `hw_ns` 以纳秒表示，CPU 的 `pmd_tsc`、`cb_tsc` 和 `ret_tsc` 以计数器刻度表示。把两类原始值直接相减，结果没有时间意义。
 
-**AWS Nitro 团队的优先级**：ENA 驱动的设计目标是高吞吐、低 CPU 占用、多租户隔离。延迟观测不在产品定位中。
+在一段频率稳定的窗口内，可以用 `T(c) = t₀ + (c - c₀) × k` 将 TSC 读数 `c` 映射到硬件时基。`k` 是每个刻度对应的纳秒数，`(c₀, t₀)` 是对同一时刻的两种读数。用独立的交叉读时样本估计这两个时钟的关系，并定期复核漂移。若通过系统时钟中转，还要计入它与 PHC 的同步误差，核对闰秒处理方式。
 
-**云上量化交易的现实**：大量机构在 AWS 上运行行情接收。它们全部使用 ENA，全部没有硬件时间戳，全部需要延迟测量。但这个群体在 DPDK 社区里没有话语权。
+| 要回答的问题 | 同一个包需要的读数 | 结果的含义 |
+|---|---|---|
+| 从硬件收包到应用取回用了多久 | `T(ret_tsc) - hw_ns` | 总延迟 `R - H` |
+| 驱动看到包之前过了多久 | `T(pmd_tsc) - hw_ns` | 设备交付和等待检查之和 `P - H` |
+| 驱动看到包之后多久才返回 | `(ret_tsc - pmd_tsc) × k` | 同一稳定 TSC 时基下的 `R - P`，可能跨多次轮询 |
 
-三方不重叠：有需求的人不在社区里，有能力做的人不认为是需求，定义标准的人假设这个场景不存在。
+一个常见的校准错误是拿第一包的硬件时间和返回时间当作 `(c₀, t₀)`。这样第一包的延迟按定义就成了零。假设第一包实际用了 5 µs，第二包用了 7 µs，算出来的第二包就只剩 2 µs。这个数表示相对第一包增加了多少，不能当作第二包的总延迟。
 
-#### 代价与边界
+### 回到开头的 5 µs
 
-**不是硬件到达时间**。`pmd_tsc` 是 Guest 侧 PMD 软件首次读到 used ring / CQ 变化的时刻。之前的 Host 侧 vhost 处理、IOMMU 翻译、PCIe 传输等环节不可见。
+如果只有硬件收包和应用返回两个时间戳，我们能确认的是总延迟。再测得驱动在第 4 µs 看到包，就可以先查前 4 µs。接下来要找的是，驱动上一次确认同一个完成项尚未就绪，是什么时候？
 
-**依赖 poll 频率**。DPDK 是轮询模型，`pmd_tsc` 的精度上限是 poll 间隔。包在两次 poll 之间的等待时间无法被观测。`pmd_tsc` 告诉你"这次 poll 看到它了"，不是"它什么时候出现在 ring 里的"。
-
-**维护成本**。Patch 直接修改驱动代码，每次 DPDK 升级需要重新适配。上游重构收包路径（比如 virtio 从 split 迁移到 packed 作为默认）时，patch 可能需要大幅重写。
-
-**仅覆盖 x86**。`rdtscp` 和 `lfence` 是 x86 指令。迁移到 ARM 实例（Graviton）需要替换为 `cntvct_el0` 等。
-
----
-
-### 总结
-
-在虚拟化环境中做网络收包延迟分解，存在一个结构性的可观测性缺口：硬件时间戳不可用，而 DPDK 的 API 抽象将 PMD 内部的时间维度信息完全封装。
-
-在 `rte_eth_rx_burst()` 内部、used ring / completion queue 首次被观测到有新数据包的时刻注入一个 TSC 时间戳，是当前架构约束下能获得的最早的软件侧观测点。
-
-这个方案的必要性来自一个简单的事实：在 AWS 上，不管你用 VM 还是 bare metal，你的网卡都是 ENA，它没有硬件时间戳，而你需要知道包是什么时候到的。在上游生态解决这个问题之前，这是你唯一的选择。
-
-后续可以考虑：将 patch 整理为 DPDK 社区可接受的 RFC，定义一个标准的 `RTE_MBUF_DYNFIELD_PMD_OBSERVE_TSC` 语义，推动虚拟设备驱动的可选观测能力成为上游功能。
+如果上次确认未就绪是在第 3 µs，等待检查最多占 1 µs，至少 3 µs 花在硬件打点到完成项可见之间。如果缺少这次检查记录，就只能报告两段合计 4 µs。提高读钟精度也无法补回这个缺失的事件。
